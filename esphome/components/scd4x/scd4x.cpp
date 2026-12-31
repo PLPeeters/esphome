@@ -6,8 +6,6 @@ namespace esphome::scd4x {
 
 ESPHOME_LOG_TAG(TAG, "scd4x");
 
-static constexpr uint16_t SCD41_ID = 0x1408;
-static constexpr uint16_t SCD40_ID = 0x440;
 static constexpr uint16_t SCD4X_CMD_GET_SERIAL_NUMBER = 0x3682;
 static constexpr uint16_t SCD4X_CMD_TEMPERATURE_OFFSET = 0x241d;
 static constexpr uint16_t SCD4X_CMD_ALTITUDE_COMPENSATION = 0x2427;
@@ -16,14 +14,14 @@ static constexpr uint16_t SCD4X_CMD_AUTOMATIC_SELF_CALIBRATION = 0x2416;
 static constexpr uint16_t SCD4X_CMD_AUTOMATIC_SELF_CALIBRATION_TARGET = 0x243a;
 static constexpr uint16_t SCD4X_CMD_START_CONTINUOUS_MEASUREMENTS = 0x21b1;
 static constexpr uint16_t SCD4X_CMD_START_LOW_POWER_CONTINUOUS_MEASUREMENTS = 0x21ac;
-static constexpr uint16_t SCD4X_CMD_START_LOW_POWER_SINGLE_SHOT = 0x219d;  // SCD41 only
+static constexpr uint16_t SCD4X_CMD_START_LOW_POWER_SINGLE_SHOT = 0x219d;  // SCD41 and SCD43 only
 static constexpr uint16_t SCD4X_CMD_START_LOW_POWER_SINGLE_SHOT_RHT_ONLY = 0x2196;
 static constexpr uint16_t SCD4X_CMD_GET_DATA_READY_STATUS = 0xe4b8;
 static constexpr uint16_t SCD4X_CMD_READ_MEASUREMENT = 0xec05;
 static constexpr uint16_t SCD4X_CMD_PERFORM_FORCED_CALIBRATION = 0x362f;
 static constexpr uint16_t SCD4X_CMD_STOP_MEASUREMENTS = 0x3f86;
 static constexpr uint16_t SCD4X_CMD_FACTORY_RESET = 0x3632;
-static constexpr uint16_t SCD4X_CMD_GET_FEATURESET = 0x202f;
+static constexpr uint16_t SCD4X_CMD_GET_SENSOR_VARIANT = 0x202f;
 static constexpr float SCD4X_TEMPERATURE_OFFSET_MULTIPLIER = (1 << 16) / 175.0f;
 
 void SCD4XComponent::setup() {
@@ -42,6 +40,33 @@ void SCD4XComponent::setup() {
       ESP_LOGD(TAG, "Serial number %02x%02x%02x%02x%02x%02x", raw_serial_number[0] >> 8, raw_serial_number[0] & 0xFF,
                raw_serial_number[1] >> 8, raw_serial_number[1] & 0xFF, raw_serial_number[2] >> 8,
                raw_serial_number[2] & 0xFF);
+
+      uint16_t sensor_variant;
+      if (!this->setup_check(this->get_register(SCD4X_CMD_GET_SENSOR_VARIANT, &sensor_variant, 1, 1),
+                             LOG_STR("Unable to identify sensor variant")))
+        return;
+
+      // The upper four bits identify the variant. The lower bits can vary.
+      const uint16_t variant = sensor_variant >> 12;
+      switch (variant) {
+        case 0:
+          ESP_LOGD(TAG, "Sensor variant: SCD40");
+          if (this->measurement_mode_ == SINGLE_SHOT || this->measurement_mode_ == SINGLE_SHOT_RHT_ONLY) {
+            this->mark_failed(LOG_STR("SCD40 does not support single-shot measurements"));
+            return;
+          }
+          break;
+        case 1:
+          ESP_LOGD(TAG, "Sensor variant: SCD41");
+          break;
+        case 5:
+          ESP_LOGD(TAG, "Sensor variant: SCD43");
+          break;
+        default:
+          ESP_LOGE(TAG, "Unknown sensor variant: 0x%04X", sensor_variant);
+          this->mark_failed(LOG_STR("Unknown sensor variant"));
+          return;
+      }
 
       if (!this->write_command(SCD4X_CMD_TEMPERATURE_OFFSET,
                                (uint16_t) (temperature_offset_ * SCD4X_TEMPERATURE_OFFSET_MULTIPLIER))) {
