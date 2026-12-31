@@ -34,10 +34,12 @@ class SCD4XComponent final : public PollingComponent, public sensirion_common::S
   void set_ready_diagnostics(bool enabled) { this->ready_diagnostics_ = enabled; }
   bool perform_forced_calibration(uint16_t current_co2_concentration);
   bool factory_reset();
+  bool perform_self_test();
 
  protected:
   bool update_ambient_pressure_compensation_(uint16_t pressure_in_hpa);
   bool start_measurement_();
+  void finish_self_test_(bool passed);
   void handle_poll_failure_();
   void poll_measurement_();
   static constexpr uint32_t DIAGNOSTIC_INTERVAL_ID = 0;
@@ -49,6 +51,7 @@ class SCD4XComponent final : public PollingComponent, public sensirion_common::S
   bool recovering_{false};
   bool resetting_{false};
   bool calibrating_{false};
+  bool self_testing_{false};
   bool ready_diagnostics_{false};
   bool diagnosing_{false};
   bool has_sample_{false};

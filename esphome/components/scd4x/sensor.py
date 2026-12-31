@@ -142,7 +142,7 @@ automation.register_apply_action(
 )
 
 
-SCD4X_RESET_ACTION_SCHEMA = maybe_simple_id(
+SCD4X_ID_ACTION_SCHEMA = maybe_simple_id(
     {
         cv.Required(CONF_ID): cv.use_id(SCD4XComponent),
     }
@@ -151,6 +151,13 @@ SCD4X_RESET_ACTION_SCHEMA = maybe_simple_id(
 
 automation.register_apply_action(
     "scd4x.factory_reset",
-    SCD4X_RESET_ACTION_SCHEMA,
+    SCD4X_ID_ACTION_SCHEMA,
     automation.ApplyCall("factory_reset()"),
+)
+
+
+automation.register_apply_action(
+    "scd4x.perform_self_test",
+    SCD4X_ID_ACTION_SCHEMA,
+    automation.ApplyCall("perform_self_test()"),
 )

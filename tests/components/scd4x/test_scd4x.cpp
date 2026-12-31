@@ -27,6 +27,11 @@ class SCD4XBus final : public i2c::I2CBus {
   bool fail_reset{false};
   bool fail_stop{false};
   uint32_t calibration_read_ms{0};
+  uint32_t self_test_read_ms{0};
+  uint16_t self_test_result{0};
+  bool corrupt_self_test_crc{false};
+  bool fail_self_test_command{false};
+  bool fail_self_test_read{false};
   std::vector<uint16_t> commands;
   std::vector<uint32_t> command_times;
 
@@ -49,13 +54,19 @@ class SCD4XBus final : public i2c::I2CBus {
         return i2c::ERROR_NOT_ACKNOWLEDGED;
       if (this->fail_stop && this->command == 0x3f86)
         return i2c::ERROR_NOT_ACKNOWLEDGED;
+      if (this->fail_self_test_command && this->command == 0x3639)
+        return i2c::ERROR_NOT_ACKNOWLEDGED;
       return i2c::ERROR_OK;
     }
     if (this->fail_variant_read && this->command == 0x202f)
       return i2c::ERROR_NOT_ACKNOWLEDGED;
+    if (this->fail_self_test_read && this->command == 0x3639)
+      return i2c::ERROR_NOT_ACKNOWLEDGED;
     if (millis() - this->command_ms < 1)
       this->early_read = true;
     for (size_t i = 0; i < out_size; i += 3) {
+      if (this->command == 0x3639)
+        this->self_test_read_ms = millis();
       uint16_t word = this->command == 0xe4b8 ? this->ready_status : 500;
       if (this->command == 0x202f)
         word = this->sensor_variant;
@@ -65,10 +76,14 @@ class SCD4XBus final : public i2c::I2CBus {
         this->calibration_read_ms = millis();
         word = this->calibration_result;
       }
+      if (this->command == 0x3639)
+        word = this->self_test_result;
       out[i] = word >> 8;
       out[i + 1] = word;
       out[i + 2] = crc8(out + i, 2, 0xFF, 0x31, true);
       if (this->command == 0x362f && this->corrupt_calibration_crc)
+        out[i + 2] ^= 1;
+      if (this->command == 0x3639 && this->corrupt_self_test_crc)
         out[i + 2] ^= 1;
     }
     return i2c::ERROR_OK;
@@ -103,6 +118,104 @@ class SCD4XTest : public ::testing::Test {
     this->advance_(31000);
   }
 };
+
+TEST_F(SCD4XTest, SelfTestWaitsBeforeCommandAndResult) {
+  ASSERT_TRUE(this->component_.perform_self_test());
+  this->advance_(499);
+  EXPECT_EQ(this->bus_.commands, (std::vector<uint16_t>{0x3f86}));
+  this->advance_(2);
+  ASSERT_EQ(this->bus_.commands, (std::vector<uint16_t>{0x3f86, 0x3639}));
+  EXPECT_GE(this->bus_.command_times[1] - this->bus_.command_times[0], 500u);
+  this->advance_(9999);
+  EXPECT_EQ(this->bus_.self_test_read_ms, 0u);
+  const auto baud_rate = logger::global_logger->get_baud_rate();
+  logger::global_logger->set_baud_rate(115200);
+  ::testing::internal::CaptureStdout();
+  this->advance_(2);
+  const std::string log = ::testing::internal::GetCapturedStdout();
+  logger::global_logger->set_baud_rate(baud_rate);
+  EXPECT_NE(log.find("Self-test passed"), std::string::npos) << log;
+  EXPECT_GE(this->bus_.self_test_read_ms - this->bus_.command_times[1], 10000u);
+  EXPECT_EQ(this->bus_.last_command(), 0x21b1);
+  EXPECT_FALSE(this->component_.status_has_warning());
+}
+
+TEST_F(SCD4XTest, SelfTestReportsMalfunctionAndCommunicationFailures) {
+  enum class Failure { MALFUNCTION, CRC, READ, COMMAND };
+  for (auto failure : {Failure::MALFUNCTION, Failure::CRC, Failure::READ, Failure::COMMAND}) {
+    this->bus_.commands.clear();
+    this->bus_.self_test_result = failure == Failure::MALFUNCTION ? 0x1234 : 0;
+    this->bus_.corrupt_self_test_crc = failure == Failure::CRC;
+    this->bus_.fail_self_test_read = failure == Failure::READ;
+    this->bus_.fail_self_test_command = failure == Failure::COMMAND;
+    this->component_.status_clear_warning();
+    ASSERT_TRUE(this->component_.perform_self_test());
+    const auto baud_rate = logger::global_logger->get_baud_rate();
+    logger::global_logger->set_baud_rate(115200);
+    ::testing::internal::CaptureStdout();
+    this->advance_(501);
+    this->advance_(10001);
+    const std::string log = ::testing::internal::GetCapturedStdout();
+    logger::global_logger->set_baud_rate(baud_rate);
+    const char *message = failure == Failure::MALFUNCTION ? "Self-test detected a malfunction: 0x1234"
+                          : failure == Failure::COMMAND   ? "Failed to send self-test command"
+                                                          : "Failed to read self-test result (I2C or CRC)";
+    EXPECT_NE(log.find(message), std::string::npos) << log;
+    EXPECT_EQ(this->bus_.last_command(), 0x21b1);
+    EXPECT_TRUE(this->component_.status_has_warning());
+  }
+}
+
+TEST_F(SCD4XTest, SelfTestRestartsConfiguredMode) {
+  const std::pair<MeasurementMode, uint16_t> modes[] = {
+      {PERIODIC, 0x21b1},
+      {LOW_POWER_PERIODIC, 0x21ac},
+      {SINGLE_SHOT, 0x219d},
+      {SINGLE_SHOT_RHT_ONLY, 0x2196},
+  };
+  for (const auto &[mode, command] : modes) {
+    this->bus_.commands.clear();
+    this->component_.set_measurement_mode(mode);
+    ASSERT_TRUE(this->component_.perform_self_test());
+    this->advance_(501);
+    this->advance_(10001);
+    EXPECT_EQ(this->bus_.commands, (std::vector<uint16_t>{0x3f86, 0x3639, command}));
+    EXPECT_FALSE(this->component_.status_has_warning());
+  }
+}
+
+TEST_F(SCD4XTest, SelfTestReportsStopAndRestartFailures) {
+  this->bus_.fail_stop = true;
+  EXPECT_FALSE(this->component_.perform_self_test());
+  EXPECT_EQ(this->bus_.commands, (std::vector<uint16_t>{0x3f86}));
+  EXPECT_TRUE(this->component_.status_has_warning());
+  this->bus_.fail_stop = false;
+  this->bus_.fail_restart = true;
+  this->component_.status_clear_warning();
+  ASSERT_TRUE(this->component_.perform_self_test());
+  this->advance_(501);
+  const auto baud_rate = logger::global_logger->get_baud_rate();
+  logger::global_logger->set_baud_rate(115200);
+  ::testing::internal::CaptureStdout();
+  this->advance_(10001);
+  const std::string log = ::testing::internal::GetCapturedStdout();
+  logger::global_logger->set_baud_rate(baud_rate);
+  EXPECT_NE(log.find("Failed to restart measurements after self-test"), std::string::npos) << log;
+  EXPECT_EQ(this->bus_.last_command(), 0x21b1);
+  EXPECT_TRUE(this->component_.status_has_warning());
+}
+
+TEST_F(SCD4XTest, SelfTestDoesNotOverlapOtherOperations) {
+  ASSERT_TRUE(this->component_.perform_self_test());
+  EXPECT_FALSE(this->component_.perform_self_test());
+  EXPECT_FALSE(this->component_.factory_reset());
+  EXPECT_FALSE(this->component_.perform_forced_calibration(500));
+  this->component_.update();
+  this->component_.set_ambient_pressure_compensation(1000);
+  this->advance_(501);
+  this->advance_(10001);
+  EXPECT_EQ(this->bus_.commands, (std::vector<uint16_t>{0x3f86, 0x3639, 0x21b1}));
+}
 
 TEST(SCD4XStartupTest, LogsFullSerialNumberWithLeadingZeros) {
   SCD4XBus bus;

@@ -21,6 +21,7 @@ static constexpr uint16_t SCD4X_CMD_READ_MEASUREMENT = 0xec05;
 static constexpr uint16_t SCD4X_CMD_PERFORM_FORCED_CALIBRATION = 0x362f;
 static constexpr uint16_t SCD4X_CMD_STOP_MEASUREMENTS = 0x3f86;
 static constexpr uint16_t SCD4X_CMD_FACTORY_RESET = 0x3632;
+static constexpr uint16_t SCD4X_CMD_PERFORM_SELF_TEST = 0x3639;
 static constexpr uint16_t SCD4X_CMD_GET_SENSOR_VARIANT = 0x202f;
 static constexpr float SCD4X_TEMPERATURE_OFFSET_MULTIPLIER = (1 << 16) / 175.0f;
 
@@ -163,7 +164,7 @@ void SCD4XComponent::dump_config() {
 }
 
 void SCD4XComponent::update() {
-  if (!this->initialized_ || this->recovering_ || this->resetting_ || this->diagnosing_) {
+  if (!this->initialized_ || this->recovering_ || this->resetting_ || this->self_testing_ || this->diagnosing_) {
     return;
   }
 
@@ -184,7 +185,7 @@ void SCD4XComponent::update() {
 }
 
 void SCD4XComponent::poll_measurement_() {
-  if (this->resetting_)
+  if (this->resetting_ || this->self_testing_)
     return;
   if (!this->write_command(SCD4X_CMD_GET_DATA_READY_STATUS)) {
     ESP_LOGW(TAG, "Data ready status command failed");
@@ -291,7 +292,7 @@ void SCD4XComponent::handle_poll_failure_() {
   // The sensor requires 500 ms after the stop command.
   this->set_timeout(500, [this]() {
     const bool started = this->start_measurement_();
-    ESP_LOGI(TAG, "Restart start command: %s", started ? "succeeded" : "failed");
+    ESP_LOGI(TAG, "Restart start command: %s", started ? LOG_STR_LITERAL("succeeded") : LOG_STR_LITERAL("failed"));
     if (!started) {
       this->recovering_ = false;
       this->status_set_warning();
@@ -314,7 +315,7 @@ bool SCD4XComponent::perform_forced_calibration(uint16_t current_co2_concentrati
     periodic measurement or single shot) for > 3 minutes in an environment with homogeneous and constant CO2
     concentration before performing a forced recalibration.
   */
-  if (this->resetting_ || this->calibrating_)
+  if (this->resetting_ || this->calibrating_ || this->self_testing_)
     return false;
   if (!this->write_command(SCD4X_CMD_STOP_MEASUREMENTS)) {
     ESP_LOGE(TAG, "Failed to stop measurements");
@@ -351,7 +352,7 @@ bool SCD4XComponent::perform_forced_calibration(uint16_t current_co2_concentrati
 }
 
 bool SCD4XComponent::factory_reset() {
-  if (!this->initialized_ || this->recovering_ || this->resetting_ || this->calibrating_)
+  if (!this->initialized_ || this->recovering_ || this->resetting_ || this->calibrating_ || this->self_testing_)
     return false;
   if (!this->write_command(SCD4X_CMD_STOP_MEASUREMENTS)) {
     ESP_LOGE(TAG, "Failed to stop measurements");
@@ -373,16 +374,64 @@ bool SCD4XComponent::factory_reset() {
     }
     // The sensor does not accept commands for 1200 ms after a factory reset.
     this->set_timeout(1200, [this]() {
-      if (!this->start_measurement_())
+      if (!this->start_measurement_()) {
         ESP_LOGE(TAG, "Failed to restart measurements after factory reset");
+      }
       this->resetting_ = false;
     });
   });
   return true;
 }
 
+bool SCD4XComponent::perform_self_test() {
+  if (!this->initialized_ || this->recovering_ || this->resetting_ || this->calibrating_ || this->self_testing_)
+    return false;
+  if (!this->write_command(SCD4X_CMD_STOP_MEASUREMENTS)) {
+    ESP_LOGE(TAG, "Failed to stop measurements for self-test");
+    this->status_set_warning();
+    return false;
+  }
+  this->self_testing_ = true;
+  if (this->diagnosing_) {
+    this->cancel_interval(DIAGNOSTIC_INTERVAL_ID);
+    this->diagnosing_ = false;
+  }
+  this->set_timeout(500, [this]() {
+    if (!this->write_command(SCD4X_CMD_PERFORM_SELF_TEST)) {
+      ESP_LOGE(TAG, "Failed to send self-test command");
+      this->finish_self_test_(false);
+      return;
+    }
+    // The sensor needs 10 seconds to complete the self-test.
+    this->set_timeout(10000, [this]() {
+      uint16_t result;
+      bool passed = false;
+      if (!this->read_data(result)) {
+        ESP_LOGE(TAG, "Failed to read self-test result (I2C or CRC)");
+      } else if (result != 0) {
+        ESP_LOGE(TAG, "Self-test detected a malfunction: 0x%04X", result);
+      } else {
+        passed = true;
+        ESP_LOGI(TAG, "Self-test passed");
+      }
+      this->finish_self_test_(passed);
+    });
+  });
+  return true;
+}
+
+void SCD4XComponent::finish_self_test_(bool passed) {
+  const bool restarted = this->start_measurement_();
+  if (!restarted) {
+    ESP_LOGE(TAG, "Failed to restart measurements after self-test");
+  }
+  if (!passed || !restarted)
+    this->status_set_warning();
+  this->self_testing_ = false;
+}
+
 void SCD4XComponent::set_ambient_pressure_compensation(float pressure_in_hpa) {
-  if (this->resetting_)
+  if (this->resetting_ || this->self_testing_)
     return;
   uint16_t new_ambient_pressure = static_cast<uint16_t>(pressure_in_hpa);
   if (!this->initialized_) {
